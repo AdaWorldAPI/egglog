@@ -43,7 +43,26 @@ jobs:
           tool: nextest,cargo-llvm-cov
       - uses: Swatinem/rust-cache@v2
       - run: make coverage
-      - uses: codecov/codecov-action@v7
+      # The coverage itself is the gate (a failing test fails `make coverage`).
+      # The upload is skipped, with a notice, only when Codecov is not set up
+      # for this repository (no CODECOV_TOKEN secret); with a token, a failed
+      # upload fails the job. The report is always kept as a workflow artifact.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
+      - id: codecov-token
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        run: |
+          if [ -n "$CODECOV_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Codecov::No CODECOV_TOKEN secret; coverage not uploaded (kept as the lcov artifact)."
+          fi
+      - if: steps.codecov-token.outputs.present == 'true'
+        uses: codecov/codecov-action@v7
         with:
           files: lcov.info
           fail_ci_if_error: true
@@ -72,10 +91,17 @@ jobs:
     permissions:
       contents: read
       id-token: write # OIDC auth for CodSpeed
+    # CodSpeed authenticates over OIDC, so there is no secret whose presence
+    # says it is set up. It counts as available on upstream, or where the
+    # repository variable CODSPEED_ENABLED is 'true'. Without it the
+    # benchmarks are still built, and the CodSpeed run is skipped with a notice.
+    env:
+      CODSPEED_AVAILABLE: ${{ github.repository == 'egraphs-good/egglog' || vars.CODSPEED_ENABLED == 'true' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        runner: ${{ fromJSON(github.event_name == 'push' && '["codspeed-macro", "ubuntu-latest"]' || github.event_name == 'issue_comment' && '["codspeed-macro"]' || '["ubuntu-latest"]') }}
+        # codspeed-macro is CodSpeed's own runner: only scheduled where CodSpeed is available
+        runner: ${{ fromJSON(github.event_name == 'push' && (github.repository == 'egraphs-good/egglog' || vars.CODSPEED_ENABLED == 'true') && '["codspeed-macro", "ubuntu-24.04"]' || github.event_name == 'issue_comment' && '["codspeed-macro"]' || '["ubuntu-24.04"]') }}
         benchmark:
           - math-microbenchmark
           - cykjson
@@ -100,6 +126,7 @@ jobs:
           - rust_rule_match_with_serialize
           - rust_rule_insert_loop
           - rust_rule_tableaction_hot_path
+          - rust_tree_extraction_chain
           - factoring-multisets
           # CodSpeed filters by substring; `math` would also run
           # `math-microbenchmark` and `proof_testing_math`.
@@ -115,10 +142,13 @@ jobs:
           tool: cargo-codspeed@4.0.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo codspeed build
-      - uses: CodSpeedHQ/action@v4
+      - if: env.CODSPEED_AVAILABLE != 'true'
+        run: echo "::notice title=CodSpeed::CodSpeed is not set up for this repository (set the CODSPEED_ENABLED variable once it is); benchmarks were built but not run."
+      - if: env.CODSPEED_AVAILABLE == 'true'
+        uses: CodSpeedHQ/action@v4
         with:
           run: cargo codspeed run ${{ matrix.benchmark }}
-          mode: ${{ matrix.runner == 'ubuntu-latest' && 'simulation' || 'walltime' }}
+          mode: ${{ matrix.runner == 'ubuntu-24.04' && 'simulation' || 'walltime' }}
   wasm:
     if: github.event_name != 'issue_comment'
     runs-on: ubuntu-latest

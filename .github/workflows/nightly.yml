@@ -7,6 +7,9 @@ on:
 
 jobs:
   nightly-benchmark:
+    # CodSpeed has no secret to test for; it counts as available on upstream or
+    # where the repository variable CODSPEED_ENABLED is 'true'
+    if: github.repository == 'egraphs-good/egglog' || vars.CODSPEED_ENABLED == 'true'
     runs-on: ubuntu-latest
     steps:
       - run: echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"

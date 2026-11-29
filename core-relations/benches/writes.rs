@@ -432,7 +432,7 @@ fn bench_workload<const K: usize, const C: usize>(
     n_merges: usize,
     threads: usize,
 ) {
-    let epoch_size = workload.len().next_multiple_of(n_merges) / n_merges;
+    let epoch_size = workload.len().div_ceil(n_merges);
     let pool = Arc::new(ThreadPool::new(threads));
     let workload_size = workload.len();
     bench
