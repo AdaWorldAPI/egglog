@@ -20,7 +20,7 @@ use crate::{
 use crate::free_join::{
     join_tail::{
         BindingInfo, InstrOrder, for_each_stage_atom, materialization_is_live_in_tail,
-        packed_child_shape_in_tail, scan_atom_tail_use, sort_plan_by_size_inner, suffix_stage_mask,
+        packed_child_shape_in_tail, scan_atom_tail_use, select_next_stage, suffix_stage_mask,
     },
     packed_cache::{FamilyId, OwnedAtomRows},
     packed_trie::ChildShape,
@@ -213,6 +213,228 @@ fn terminal_catalog_filter_case(stale: bool, arity: usize) {
 }
 
 #[test]
+fn materialized_full_and_key_only_morsels_preserve_rejected_frames_and_join_tails() {
+    use super::{InPlaceMaterializer, JoinState, MatSpec, ScopedMaterializer};
+    use crate::{
+        Database,
+        free_join::{ProcessedConstraints, plan::JoinStages},
+        numeric_id::DenseIdMap,
+        query::{Atom, VarColumnMap},
+        table_shortcuts::{TimestampedTable, v},
+    };
+
+    const KEYS: usize = 1025;
+    const VALUES: usize = 40;
+    let variables = [0, 1, 2].map(Variable::from_usize);
+    let [x, y, _] = variables;
+    let input_mat = MatId::from_usize(0);
+    let output_mat = MatId::from_usize(1);
+    let mut expected = Vec::new();
+    for key in 0..KEYS {
+        if key % 3 != 0 {
+            for value in 0..VALUES {
+                expected.push(vec![v(key), v(value), v(100_000 + key * VALUES + value)]);
+            }
+        }
+    }
+    // KeyOnly has 683 surviving frames: two full 256-frame morsels and a
+    // remainder. Full also crosses boundaries inside one materialized group.
+    assert!(KEYS - KEYS.div_ceil(3) > 2 * 256);
+
+    for mode in [MatScanMode::Full, MatScanMode::KeyOnly] {
+        for workers in [1, 4] {
+            let pool = egglog_concurrency::ThreadPool::new(workers);
+            let mut actual = pool.install(|| {
+                let mut db = Database::default();
+                let mut add_table = |arity| {
+                    db.add_table(
+                        TimestampedTable::new(arity, arity, Box::new(|_, _, _, _| false)),
+                        std::iter::empty(),
+                        std::iter::empty(),
+                    )
+                };
+                let facts = add_table(3);
+                let gate = add_table(1);
+                let mut materialization = IndexMap::default();
+                {
+                    let mut fact_buf = db.new_buffer(facts);
+                    let mut gate_buf = db.new_buffer(gate);
+                    for key in 0..KEYS {
+                        let mut values = RowBuffer::new(1);
+                        for value in 0..VALUES {
+                            fact_buf.stage_insert(&[
+                                v(key),
+                                v(value),
+                                v(100_000 + key * VALUES + value),
+                            ]);
+                            values.add_row(&[v(value)]);
+                        }
+                        materialization.insert(vec![v(key)], values);
+                        if key % 3 != 0 {
+                            gate_buf.stage_insert(&[v(key)]);
+                        }
+                    }
+                }
+                db.merge_all();
+                let mut atoms = DenseIdMap::new();
+                for (atom, table, vars) in [
+                    (AtomId::from_usize(0), facts, variables.as_slice()),
+                    (AtomId::from_usize(1), gate, variables[..1].as_ref()),
+                ] {
+                    let mut var_columns = VarColumnMap::default();
+                    for (column, var) in vars.iter().enumerate() {
+                        var_columns.insert(*var, ColumnId::from_usize(column));
+                    }
+                    atoms.insert(
+                        atom,
+                        Atom {
+                            table,
+                            var_columns,
+                            constraints: ProcessedConstraints::dummy(),
+                        },
+                    );
+                }
+                let atoms = Arc::new(atoms);
+                let full = mode == MatScanMode::Full;
+                let columns = if full {
+                    smallvec![ColumnId::new(0), ColumnId::new(1)]
+                } else {
+                    smallvec![ColumnId::new(0)]
+                };
+                let mut bind = smallvec![(ColumnId::new(0), x)];
+                if full {
+                    bind.push((ColumnId::new(1), y));
+                }
+                let mut instrs = vec![JoinStage::FusedIntersectMat {
+                    cover: input_mat,
+                    mode: mode.clone(),
+                    bind,
+                    // Reject after the first probe has buffered a refinement,
+                    // exercising rollback of both instructions and side rows.
+                    to_intersect: vec![
+                        (
+                            ScanSpec {
+                                to_index: SubAtom {
+                                    atom: AtomId::new(0),
+                                    vars: columns.clone(),
+                                },
+                                constraints: vec![],
+                            },
+                            columns,
+                        ),
+                        (scan(1), smallvec![ColumnId::new(0)]),
+                    ],
+                }];
+                if !full {
+                    instrs.push(intersect_stage(0, 1));
+                }
+                instrs.push(intersect_stage(0, 2));
+                let stages = JoinStages::new(instrs);
+                let layout = prepared_for(&stages.instrs);
+                let prepared = PreparedJoinIndexes::from_layout(&layout, &[]);
+                let mut binding_info = BindingInfo::default();
+                for (atom, info) in atoms.iter() {
+                    binding_info.insert_subset(atom, db.get_table(info.table).all());
+                }
+                binding_info
+                    .materializations
+                    .insert(input_mat, Arc::new(materialization));
+                let arena = egglog_concurrency::SharedArena::new();
+                let exec = super::ExecutionState::new(db.read_only_view(), Default::default());
+                let join = JoinState::new(&db, exec.seed(), None, &arena);
+                let mut order = InstrOrder::from_iter(0..stages.instrs.len());
+                let mut leaves = smallvec![false; stages.instrs.len()];
+                let remaining = prepared.all_stage_mask::<u64>();
+                let mut specs = DenseIdMap::new();
+                specs.insert(
+                    output_mat,
+                    MatSpec {
+                        msg_vars: variables.into_iter().collect(),
+                        val_vars: smallvec![],
+                    },
+                );
+                let output = if workers == 1 {
+                    let mut materializations = DenseIdMap::new();
+                    materializations.insert(output_mat, IndexMap::default());
+                    let mut buf = InPlaceMaterializer {
+                        specs: &specs,
+                        materializations,
+                        scratch_key: vec![],
+                        scratch_val: vec![],
+                    };
+                    join.run_plan(
+                        &stages,
+                        &prepared,
+                        &atoms,
+                        output_mat,
+                        &mut order,
+                        &mut leaves,
+                        0,
+                        None,
+                        remaining,
+                        &mut binding_info,
+                        &mut buf,
+                    );
+                    buf.materializations
+                        .unwrap_val(output_mat)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                } else {
+                    let retired = super::RetiredLocalStates::default();
+                    let mut outputs = DenseIdMap::new();
+                    outputs.insert(output_mat, Arc::new(crate::common::DashMap::default()));
+                    let outputs = Arc::new(outputs);
+                    let specs = Arc::new(specs);
+                    pool.scope(|scope| {
+                        let mut buf = ScopedMaterializer {
+                            scope,
+                            retired_states: &retired,
+                            specs,
+                            materializations: outputs.clone(),
+                            scratch_key: vec![],
+                            scratch_val: vec![],
+                        };
+                        join.run_plan(
+                            &stages,
+                            &prepared,
+                            &atoms,
+                            output_mat,
+                            &mut order,
+                            &mut leaves,
+                            0,
+                            None,
+                            remaining,
+                            &mut binding_info,
+                            &mut buf,
+                        );
+                    });
+                    outputs[output_mat]
+                        .iter()
+                        .map(|entry| (entry.key().clone(), entry.value().clone()))
+                        .collect()
+                };
+                assert!(binding_info.materializations.contains_key(input_mat));
+                for (atom, info) in atoms.iter() {
+                    assert_eq!(
+                        binding_info.subsets[atom].size(),
+                        db.get_table(info.table).all().size()
+                    );
+                }
+                output
+                    .into_iter()
+                    .map(|(key, rows)| {
+                        assert_eq!(rows.len(), 1, "each binding must be emitted exactly once");
+                        key
+                    })
+                    .collect::<Vec<_>>()
+            });
+            actual.sort();
+            assert_eq!(actual, expected, "{mode:?}, workers={workers}");
+        }
+    }
+}
+
+#[test]
 fn shared_packed_root_keys_are_canonical_and_single_flight() {
     let unshared = OwnedAtomRows::new(Subset::Dense(crate::OffsetRange::new(
         crate::RowId::from_usize(0),
@@ -307,42 +529,502 @@ fn mat_stage(mat_id: usize) -> JoinStage {
 }
 
 fn intersect_stage(atom: usize, column: usize) -> JoinStage {
+    intersect_atoms_stage(&[atom], column)
+}
+
+fn intersect_atoms_stage(atoms: &[usize], column: usize) -> JoinStage {
     JoinStage::Intersect {
         var: Variable::from_usize(column),
-        scans: smallvec![SingleScanSpec {
-            atom: AtomId::from_usize(atom),
-            column: ColumnId::from_usize(column),
-            cs: Vec::new(),
-        }],
+        scans: atoms
+            .iter()
+            .map(|&atom| SingleScanSpec {
+                atom: AtomId::from_usize(atom),
+                column: ColumnId::from_usize(column),
+                cs: Vec::new(),
+            })
+            .collect(),
     }
 }
 
-#[test]
-fn mixed_recursive_dvo_keeps_the_plan_prefix_as_its_refinement_anchor() {
-    let stages = vec![
-        intersect_stage(0, 0),
-        intersect_stage(1, 0),
-        intersect_stage(1, 1),
-        mat_stage(0),
-    ];
+fn binding_info_with_sizes(sizes: &[usize]) -> BindingInfo<'static, 'static> {
     let mut binding_info = BindingInfo::default();
-    for atom in 0..2 {
+    for (atom, &rows) in sizes.iter().enumerate() {
         binding_info.insert_subset(
             AtomId::from_usize(atom),
             Subset::Dense(crate::OffsetRange::new(
                 crate::RowId::from_usize(0),
-                crate::RowId::from_usize(100),
+                crate::RowId::from_usize(rows),
             )),
         );
     }
+    binding_info
+}
 
-    // Stage 1 happened to run first in this branch. The stable plan prefix
-    // still anchors the recursive ordering to stage 0 / atom 0. Using the
-    // physical prefix here would instead promote stage 2 / atom 1.
-    let mut order = InstrOrder::from_iter([1, 0, 2, 3].into_iter());
-    sort_plan_by_size_inner(&mut order, 1..3, &stages, &mut binding_info);
+#[test]
+fn initial_dvo_selects_only_the_first_stage() {
+    let stages = vec![
+        intersect_stage(0, 0),
+        intersect_stage(1, 0),
+        intersect_stage(0, 1),
+        intersect_stage(2, 0),
+    ];
+    let binding_info = binding_info_with_sizes(&[160, 80, 66]);
+    let mut order = InstrOrder::from_iter(0..stages.len());
 
-    assert_eq!(order, InstrOrder::from_iter([1, 0, 2, 3].into_iter()));
+    select_next_stage(
+        &mut order,
+        &mut smallvec![false; stages.len()],
+        0,
+        &stages,
+        &binding_info,
+    );
+
+    // Choose the root before partitioning it, but defer the remaining choices
+    // until that root has actually filtered their inputs.
+    assert_eq!(order, InstrOrder::from_iter([3, 0, 1, 2].into_iter()));
+}
+
+#[test]
+fn initial_dvo_preserves_materialized_key_root_priority() {
+    let stages = vec![
+        JoinStage::FusedIntersectMat {
+            cover: MatId::from_usize(0),
+            mode: MatScanMode::KeyOnly,
+            bind: smallvec![(ColumnId::from_usize(0), Variable::from_usize(0))],
+            to_intersect: Vec::new(),
+        },
+        intersect_stage(0, 1),
+    ];
+    for (rows, expected) in [(1, [0, 1]), (3, [0, 1])] {
+        let mut binding_info = binding_info_with_sizes(&[rows]);
+        let keys = (0..2)
+            .map(|key| (vec![Value::from_usize(key)], RowBuffer::new(1)))
+            .collect();
+        binding_info
+            .materializations
+            .insert(MatId::from_usize(0), Arc::new(keys));
+        let mut order = InstrOrder::from_iter(0..stages.len());
+
+        select_next_stage(
+            &mut order,
+            &mut smallvec![false; stages.len()],
+            0,
+            &stages,
+            &binding_info,
+        );
+
+        assert_eq!(order, InstrOrder::from_iter(expected.into_iter()));
+    }
+}
+
+#[test]
+fn runtime_dvo_preserves_materialized_key_priority_over_smaller_rows() {
+    let stages = vec![
+        intersect_stage(1, 0),
+        JoinStage::FusedIntersectMat {
+            cover: MatId::from_usize(0),
+            mode: MatScanMode::KeyOnly,
+            bind: smallvec![(ColumnId::from_usize(0), Variable::from_usize(1))],
+            to_intersect: Vec::new(),
+        },
+        intersect_stage(0, 2),
+    ];
+    let mut binding_info = binding_info_with_sizes(&[1, 10]);
+    let keys = (0..2)
+        .map(|key| (vec![Value::from_usize(key)], RowBuffer::new(1)))
+        .collect();
+    binding_info
+        .materializations
+        .insert(MatId::from_usize(0), Arc::new(keys));
+    let mut order = InstrOrder::from_iter(0..stages.len());
+
+    select_next_stage(
+        &mut order,
+        &mut smallvec![false; stages.len()],
+        1,
+        &stages,
+        &binding_info,
+    );
+
+    // The common key applies after the root too. This intentionally differs
+    // from a first-only policy that uses row counts alone at runtime.
+    assert_eq!(order, InstrOrder::from_iter([0, 1, 2].into_iter()));
+}
+
+fn key_only_stage(mat_id: usize, arity: usize, probes: usize) -> JoinStage {
+    JoinStage::FusedIntersectMat {
+        cover: MatId::from_usize(mat_id),
+        mode: MatScanMode::KeyOnly,
+        bind: (0..arity)
+            .map(|i| (ColumnId::from_usize(i), Variable::from_usize(i)))
+            .collect(),
+        to_intersect: (0..probes).map(|atom| (scan(atom), smallvec![])).collect(),
+    }
+}
+
+fn insert_materialized_keys(binding_info: &mut BindingInfo<'_, '_>, id: usize, rows: usize) {
+    let keys = (0..rows)
+        .map(|key| (vec![Value::from_usize(key)], RowBuffer::new(1)))
+        .collect();
+    binding_info
+        .materializations
+        .insert(MatId::from_usize(id), Arc::new(keys));
+}
+
+#[test]
+fn common_dvo_key_orders_by_arity_then_rows_then_relations_then_physical_ties() {
+    // Arity beats the ordinary singleton and one-key materialization; rows
+    // break the two-key tie, then relations, then current physical order.
+    for prefix in [0, 1] {
+        let mut stages: Vec<_> = (0..prefix).map(|_| intersect_stage(0, 9)).collect();
+        stages.push(intersect_stage(0, 8));
+        stages.extend([
+            key_only_stage(0, 1, 0),
+            key_only_stage(1, 2, 0),
+            key_only_stage(2, 2, 0),
+            key_only_stage(3, 2, 1),
+            key_only_stage(4, 2, 1),
+        ]);
+        let mut binding_info = binding_info_with_sizes(&[1]);
+        for (id, rows) in [1, 4, 2, 2, 2].into_iter().enumerate() {
+            insert_materialized_keys(&mut binding_info, id, rows);
+        }
+        for reversed_tie in [false, true] {
+            let mut positions: Vec<_> = (0..stages.len()).collect();
+            if reversed_tie {
+                positions.swap(prefix + 4, prefix + 5);
+            }
+            let winner = positions[prefix + 4];
+            let mut expected = positions.clone();
+            expected.remove(prefix + 4);
+            expected.insert(prefix, winner);
+            let mut order = InstrOrder::from_iter(positions.into_iter());
+            select_next_stage(
+                &mut order,
+                &mut smallvec![false; stages.len()],
+                prefix,
+                &stages,
+                &binding_info,
+            );
+            assert_eq!(order, InstrOrder::from_iter(expected.into_iter()));
+        }
+    }
+}
+
+#[test]
+fn common_dvo_key_cannot_cross_barriers_but_applies_in_the_next_phase() {
+    for mode in [
+        MatScanMode::Full,
+        MatScanMode::Value(smallvec![Variable::from_usize(9)]),
+        MatScanMode::Lookup(smallvec![Variable::from_usize(9)]),
+    ] {
+        let stages = vec![
+            intersect_stage(0, 9),
+            JoinStage::FusedIntersectMat {
+                cover: MatId::from_usize(0),
+                mode,
+                bind: SmallVec::new(),
+                to_intersect: Vec::new(),
+            },
+            intersect_stage(0, 8),
+            key_only_stage(1, 2, 0),
+        ];
+        let mut binding_info = binding_info_with_sizes(&[1]);
+        insert_materialized_keys(&mut binding_info, 1, 100);
+        let mut order = InstrOrder::from_iter(0..stages.len());
+        let mut leaf_scans = smallvec![false; stages.len()];
+        for start in [0, 1] {
+            select_next_stage(&mut order, &mut leaf_scans, start, &stages, &binding_info);
+            assert_eq!(order, InstrOrder::from_iter(0..stages.len()));
+        }
+        select_next_stage(&mut order, &mut leaf_scans, 2, &stages, &binding_info);
+        assert_eq!(order, InstrOrder::from_iter([0, 1, 3, 2].into_iter()));
+    }
+}
+
+#[test]
+fn common_dvo_key_keeps_materialization_leaf_flags_consistent() {
+    use crate::free_join::join_tail::recompute_leaf_scans;
+    let stages = vec![
+        intersect_stage(0, 9),
+        intersect_stage(1, 8),
+        key_only_stage(0, 1, 0),
+        JoinStage::FusedIntersectMat {
+            cover: MatId::from_usize(1),
+            mode: MatScanMode::Lookup(smallvec![Variable::from_usize(0)]),
+            bind: SmallVec::new(),
+            to_intersect: Vec::new(),
+        },
+    ];
+    let mut binding_info = binding_info_with_sizes(&[1, 2]);
+    insert_materialized_keys(&mut binding_info, 0, 100);
+    let mut order = InstrOrder::from_iter(0..stages.len());
+    let mut leaf_scans = smallvec![false; stages.len()];
+    recompute_leaf_scans(&order, &mut leaf_scans, &stages, 0);
+    for _ in 0..2 {
+        select_next_stage(&mut order, &mut leaf_scans, 1, &stages, &binding_info);
+        assert_eq!(order, InstrOrder::from_iter([0, 2, 1, 3].into_iter()));
+        let mut expected = smallvec![false; stages.len()];
+        recompute_leaf_scans(&order, &mut expected, &stages, 0);
+        assert_eq!(leaf_scans, expected);
+        assert!(
+            !leaf_scans[1],
+            "the lookup still needs the materialized key scalar"
+        );
+    }
+}
+
+#[test]
+fn initial_dvo_keeps_materialization_barriers_and_later_phases_fixed() {
+    for mode in [
+        MatScanMode::Full,
+        MatScanMode::Value(smallvec![Variable::from_usize(0)]),
+        MatScanMode::Lookup(smallvec![Variable::from_usize(0)]),
+    ] {
+        let stages = vec![
+            intersect_stage(0, 0),
+            intersect_stage(1, 0),
+            JoinStage::FusedIntersectMat {
+                cover: MatId::from_usize(0),
+                mode,
+                bind: SmallVec::new(),
+                to_intersect: Vec::new(),
+            },
+            intersect_stage(0, 1),
+            intersect_stage(2, 0),
+        ];
+        let binding_info = binding_info_with_sizes(&[160, 66, 1]);
+        let mut order = InstrOrder::from_iter(0..stages.len());
+
+        select_next_stage(
+            &mut order,
+            &mut smallvec![false; stages.len()],
+            0,
+            &stages,
+            &binding_info,
+        );
+
+        // The singleton after the barrier cannot be selected or moved yet.
+        assert_eq!(order, InstrOrder::from_iter([1, 0, 2, 3, 4].into_iter()));
+    }
+}
+
+#[test]
+fn initial_dvo_initializes_leaf_scans_even_without_reordering() {
+    let stages = [
+        JoinStage::FusedIntersect {
+            cover: scan(0),
+            bind: smallvec![(ColumnId::from_usize(0), Variable::from_usize(0))],
+            to_intersect: Vec::new(),
+        },
+        intersect_stage(1, 1),
+    ];
+    let binding_info = binding_info_with_sizes(&[1, 2]);
+    // Cover empty, singleton, and multi-stage initialization. The first stage
+    // remains first in each case, but its factorization flag still needs work.
+    for len in 0..=stages.len() {
+        let mut order = InstrOrder::from_iter(0..len);
+        let mut leaf_scans = smallvec![false; len];
+
+        select_next_stage(
+            &mut order,
+            &mut leaf_scans,
+            0,
+            &stages[..len],
+            &binding_info,
+        );
+
+        assert_eq!(order, InstrOrder::from_iter(0..len));
+        assert_eq!(leaf_scans.as_slice(), &[true, false][..len]);
+    }
+}
+
+#[test]
+fn runtime_dvo_compares_residual_rows_regardless_of_prior_refinement() {
+    let stages = vec![
+        intersect_stage(0, 0),
+        intersect_stage(1, 0),
+        intersect_stage(1, 1),
+    ];
+    for (residual_sizes, expected) in [
+        ([7_582, 70], [1, 2, 0]),
+        ([70, 7_582], [1, 0, 2]),
+        ([1, 2], [1, 0, 2]),
+        ([100, 100], [1, 0, 2]),
+    ] {
+        let binding_info = binding_info_with_sizes(&residual_sizes);
+        // Only atom 1 has been refined. The smaller residual wins, with the
+        // current physical order deciding a tie, even if atom 0 is unrefined.
+        let mut order = InstrOrder::from_iter([1, 0, 2].into_iter());
+        select_next_stage(
+            &mut order,
+            &mut smallvec![false; stages.len()],
+            1,
+            &stages,
+            &binding_info,
+        );
+        assert_eq!(
+            order,
+            InstrOrder::from_iter(expected.into_iter()),
+            "residual sizes: {residual_sizes:?}"
+        );
+    }
+}
+
+#[test]
+fn runtime_dvo_breaks_equal_row_counts_by_number_of_scans() {
+    let stages = vec![
+        intersect_stage(0, 0),
+        intersect_stage(0, 1),
+        intersect_atoms_stage(&[1, 2], 2),
+    ];
+    let binding_info = binding_info_with_sizes(&[100, 100, 200]);
+    let mut order = InstrOrder::from_iter(0..stages.len());
+
+    // Both candidates can scan 100 rows. The two unrefined scans take
+    // precedence over a single scan of the already refined atom.
+    select_next_stage(
+        &mut order,
+        &mut smallvec![false; stages.len()],
+        1,
+        &stages,
+        &binding_info,
+    );
+    assert_eq!(order, InstrOrder::from_iter([0, 2, 1].into_iter()));
+}
+
+#[test]
+fn runtime_dvo_preserves_physical_order_when_rows_and_scans_tie() {
+    let stages = vec![
+        intersect_stage(0, 0),
+        intersect_stage(1, 0),
+        intersect_stage(1, 1),
+        intersect_stage(0, 1),
+        intersect_stage(1, 2),
+    ];
+    for physical_order in [[0, 1, 2, 3, 4], [0, 1, 2, 4, 3]] {
+        let binding_info = binding_info_with_sizes(&[100, 100]);
+        let original = InstrOrder::from_iter(physical_order.into_iter());
+        let mut order = original.clone();
+
+        // Atom 0 has depth one and atom 1 has depth two. Neither depth nor
+        // logical stage number should break a tie in the immediate choice.
+        select_next_stage(
+            &mut order,
+            &mut smallvec![false; stages.len()],
+            3,
+            &stages,
+            &binding_info,
+        );
+        assert_eq!(order, original);
+    }
+}
+
+#[test]
+fn runtime_dvo_uses_live_sizes_only_for_the_next_stage() {
+    let stages = vec![
+        intersect_stage(0, 0),
+        intersect_stage(0, 1),
+        intersect_stage(0, 2),
+        intersect_stage(1, 0),
+        intersect_stage(0, 3),
+        intersect_stage(1, 1),
+        intersect_stage(2, 0),
+    ];
+    for small_rows in [1, 2] {
+        let binding_info = binding_info_with_sizes(&[65, small_rows, 1]);
+        let original = InstrOrder::from_iter(0..stages.len());
+
+        // Atom 2's unrefined singleton wins when atom 1 has two rows; when
+        // both have one row, physical order selects atom 1. Insert the winning
+        // stage before the current one, preserving every other relative order.
+        let mut order = original;
+        let mut leaf_scans = smallvec![false; stages.len()];
+        select_next_stage(&mut order, &mut leaf_scans, 4, &stages, &binding_info);
+        let expected = if small_rows == 1 {
+            [0, 1, 2, 3, 5, 4, 6]
+        } else {
+            [0, 1, 2, 3, 6, 4, 5]
+        };
+        assert_eq!(order, InstrOrder::from_iter(expected.into_iter()));
+    }
+}
+
+#[test]
+fn runtime_dvo_leaves_unexecuted_suffix_in_its_existing_order() {
+    let stages = vec![
+        intersect_atoms_stage(&[0, 2], 0),
+        intersect_atoms_stage(&[0, 1], 1),
+        intersect_atoms_stage(&[2, 4], 2),
+        intersect_atoms_stage(&[0, 3], 3),
+    ];
+    let binding_info = binding_info_with_sizes(&[160, 66, 80, 160, 80]);
+    let mut order = InstrOrder::from_iter(0..stages.len());
+    let mut leaf_scans = smallvec![false; stages.len()];
+
+    // Stage 1 wins with 66 rows versus 80 and 160. Speculatively counting its
+    // refinements would move stage 3 ahead of stage 2. Runtime ordering must
+    // leave both alone until stage 1 has executed and its residuals are known.
+    select_next_stage(&mut order, &mut leaf_scans, 1, &stages, &binding_info);
+    assert_eq!(order, InstrOrder::from_iter([0, 1, 2, 3].into_iter()));
+}
+
+#[test]
+fn runtime_dvo_reconsiders_the_next_stage_after_residuals_change() {
+    let stages = vec![
+        intersect_stage(0, 0),
+        intersect_stage(0, 1),
+        intersect_stage(1, 0),
+        intersect_stage(2, 0),
+    ];
+    let mut binding_info = binding_info_with_sizes(&[160, 66, 80]);
+    let mut order = InstrOrder::from_iter(0..stages.len());
+    let mut leaf_scans = smallvec![false; stages.len()];
+    select_next_stage(&mut order, &mut leaf_scans, 1, &stages, &binding_info);
+    assert_eq!(order, InstrOrder::from_iter([0, 2, 1, 3].into_iter()));
+
+    // Model the residuals after the chosen stage executes. The immediately
+    // following choice must observe them even at physical position two.
+    binding_info = binding_info_with_sizes(&[5, 66, 2]);
+    select_next_stage(&mut order, &mut leaf_scans, 2, &stages, &binding_info);
+    assert_eq!(order, InstrOrder::from_iter([0, 2, 3, 1].into_iter()));
+}
+
+#[test]
+fn runtime_dvo_does_not_restart_live_size_priority_after_a_barrier() {
+    let stages = vec![
+        intersect_stage(0, 0),
+        intersect_stage(0, 1),
+        intersect_stage(1, 0),
+        JoinStage::FusedIntersectMat {
+            cover: MatId::from_usize(0),
+            mode: MatScanMode::Lookup(smallvec![Variable::from_usize(0)]),
+            bind: SmallVec::new(),
+            to_intersect: Vec::new(),
+        },
+        intersect_stage(0, 2),
+        intersect_stage(1, 1),
+    ];
+    for start in [2, 3] {
+        let binding_info = binding_info_with_sizes(&[65, 1]);
+        let original = InstrOrder::from_iter([0, 1, 2, 3, 5, 4].into_iter());
+        let mut order = original.clone();
+        let mut leaf_scans = smallvec![false; stages.len()];
+
+        // Whether the next position is the sole stage before the barrier or
+        // the barrier itself, the later phase keeps its existing order. Even
+        // the old speculative depth preference must not move atom 0 ahead.
+        select_next_stage(&mut order, &mut leaf_scans, start, &stages, &binding_info);
+        assert_eq!(order, original);
+    }
+
+    // Once the barrier has executed, the new phase can select its own next
+    // stage from fresh residuals, without changing the executed prefix.
+    let binding_info = binding_info_with_sizes(&[65, 1]);
+    let mut order = InstrOrder::from_iter(0..stages.len());
+    let mut leaf_scans = smallvec![false; stages.len()];
+    select_next_stage(&mut order, &mut leaf_scans, 4, &stages, &binding_info);
+    assert_eq!(order, InstrOrder::from_iter([0, 1, 2, 3, 5, 4].into_iter()));
 }
 
 fn prepared_for(stages: &[JoinStage]) -> PreparedJoinLayout {
@@ -825,5 +1507,40 @@ fn row_handle_cardinality_tracks_each_storage_representation() {
         let clone = rows.clone();
         drop(rows);
         assert_eq!(clone.size(), clone.subset().size());
+    }
+}
+
+#[test]
+fn runtime_leaf_flags_match_full_refresh_after_changed_and_unchanged_choices() {
+    use crate::free_join::join_tail::recompute_leaf_scans;
+    let stages = vec![
+        intersect_stage(3, 0),
+        JoinStage::FusedIntersect {
+            cover: scan(0),
+            bind: SmallVec::new(),
+            to_intersect: Vec::new(),
+        },
+        intersect_stage(1, 0),
+        intersect_stage(0, 1),
+        JoinStage::FusedIntersect {
+            cover: scan(2),
+            bind: SmallVec::new(),
+            to_intersect: Vec::new(),
+        },
+    ];
+    let mut order = InstrOrder::from_iter(0..stages.len());
+    let mut leaf_scans = smallvec![false; stages.len()];
+    recompute_leaf_scans(&order, &mut leaf_scans, &stages, 0);
+    for sizes in [[10, 2, 20, 1], [10, 2, 20, 1], [1, 2, 20, 1], [10, 2, 1, 1]] {
+        select_next_stage(
+            &mut order,
+            &mut leaf_scans,
+            1,
+            &stages,
+            &binding_info_with_sizes(&sizes),
+        );
+        let mut expected = smallvec![false; stages.len()];
+        recompute_leaf_scans(&order, &mut expected, &stages, 0);
+        assert_eq!(leaf_scans, expected);
     }
 }
