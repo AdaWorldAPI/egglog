@@ -43,12 +43,35 @@ jobs:
           tool: nextest,cargo-llvm-cov
       - uses: Swatinem/rust-cache@v2
       - run: make coverage
-      - uses: codecov/codecov-action@v7
+      # The coverage itself is the gate (a failing test fails `make coverage`).
+      # Uploading it to Codecov is a detail: a repository without a Codecov
+      # token, or a Codecov outage, leaves a notice instead of a red job. The
+      # report is always kept as a workflow artifact.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
+      - id: codecov-token
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        run: |
+          if [ -n "$CODECOV_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Codecov::No CODECOV_TOKEN secret; coverage not uploaded (kept as the lcov artifact)."
+          fi
+      - id: codecov-upload
+        if: steps.codecov-token.outputs.present == 'true'
+        continue-on-error: true
+        uses: codecov/codecov-action@v7
         with:
           files: lcov.info
           fail_ci_if_error: true
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      - if: steps.codecov-upload.outcome == 'failure'
+        run: echo "::warning title=Codecov::Upload to Codecov failed; coverage was not published (kept as the lcov artifact)."
   nits:
     if: github.event_name != 'issue_comment'
     runs-on: ubuntu-latest
